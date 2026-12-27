@@ -3,7 +3,6 @@
   <PropertyGroup>
     <OutputType>Exe</OutputType>
     <StartWorkingDirectory>$(RootDir)</StartWorkingDirectory>
-    <StartArguments>--no-publish</StartArguments>
     <IsPackable>false</IsPackable>
   </PropertyGroup>
 
