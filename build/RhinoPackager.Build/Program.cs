@@ -6,22 +6,9 @@ Props props = new("src/Package.props");
 Github github = new("visose", "RhinoPackager");
 
 app.Add(
-    [
-        new CheckVersion
-        (
-            props: props,
-            github: github
-        ),
-        new Nuget
-        (
-            props: props,
-            project: "src/RhinoPackager/RhinoPackager.csproj"
-        ),
-        new Release
-        (
-            props: props,
-            github: github
-        )
-    ]);
+    new CheckVersion(props, github),
+    new Test("tests/RhinoPackager.Tests/RhinoPackager.Tests.csproj"),
+    new Nuget(props, "src/RhinoPackager/RhinoPackager.csproj"),
+    new Release(props, github, notesFile: "RELEASE"));
 
 return await app.Run();

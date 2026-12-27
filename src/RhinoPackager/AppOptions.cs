@@ -6,55 +6,41 @@ public sealed record AppOptions(bool Publish, string Configuration)
 
     public static AppOptions Parse(string[] args)
     {
-        var publish = false;
-        var configuration = DefaultConfiguration;
+        bool? publish = null;
+        string? configuration = null;
 
-        for (var i = 0; i < args.Length; i++)
+        int i = 0;
+        while (i < args.Length)
         {
-            var arg = args[i];
-
-            switch (arg)
+            var option = args[i++];
+            switch (option)
             {
-                case "--publish":
-                    publish = true;
+                case "--publish" or "--no-publish" or "--dry-run":
+                    bool requested = option == "--publish";
+                    if (publish is not null && publish != requested)
+                        throw new ArgumentException("Cannot combine --publish with --dry-run or --no-publish.");
+
+                    publish = requested;
                     break;
 
-                case "--no-publish":
-                case "--dry-run":
-                    publish = false;
-                    break;
+                case "-c" or "--configuration":
+                    if (configuration is not null)
+                        throw new ArgumentException("Specify the build configuration only once.");
 
-                case "-c":
-                case "--configuration":
-                    configuration = ReadValue(args, ref i, arg);
-                    break;
+                    if (i == args.Length || string.IsNullOrWhiteSpace(args[i]) || args[i].StartsWith('-'))
+                        throw new ArgumentException("Missing configuration name.");
 
-                case "debug":
-                    throw new ArgumentException("The debug argument was removed. Use --no-publish instead.");
+                    configuration = args[i++];
+                    if (configuration.IndexOfAny([';', ',', '=', '"', '\r', '\n']) >= 0)
+                        throw new ArgumentException("Expected a single configuration name.");
+                    break;
 
                 default:
-                    throw new ArgumentException($"Unknown argument '{arg}'. Use --publish, --no-publish, or --configuration <name>.");
+                    throw new ArgumentException(
+                        $"Unknown argument '{option}'. Use --publish, --no-publish, --dry-run or --configuration <name>.");
             }
         }
 
-        if (string.IsNullOrWhiteSpace(configuration))
-            throw new ArgumentException("Configuration cannot be empty.");
-
-        return new(publish, configuration);
+        return new(publish ?? false, configuration ?? DefaultConfiguration);
     }
-
-    static string ReadValue(string[] args, ref int index, string option)
-    {
-        if (index + 1 >= args.Length)
-            throw new ArgumentException($"Missing value for {option}.");
-
-        index++;
-        return args[index];
-    }
-}
-
-public sealed record CommandContext(AppOptions Options)
-{
-    public bool Publish => Options.Publish;
-    public string Configuration => Options.Configuration;
 }

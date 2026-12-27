@@ -1,0 +1,8 @@
+﻿- version: 1.6.0
+  changes:
+    - GitHub releases wait for asset uploads and target the built commit in GitHub Actions.
+    - Dry runs validate versions and assets locally. Prerelease detection now includes `-rc` and `-preview`.
+    - NuGet supports inherited package IDs, verifies versions and uses `dotnet nuget sign`.
+    - Yak preserves unrelated output files. Linux x64 builds verify the Yak 0.20.0 checksum.
+    - "Upgrading: Avoid duplicate or empty properties. Pass CI secrets through environment variables. Resolve certificate paths from the working directory."
+    - "Packaging: Use unique Yak tags and exact icon paths. ZIP and Yak reject symlinks and junctions."

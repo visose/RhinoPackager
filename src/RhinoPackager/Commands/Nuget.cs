@@ -1,95 +1,85 @@
-﻿using static RhinoPackager.Util;
+﻿using System.IO.Compression;
+using System.Xml.Linq;
+using NuGet.Versioning;
+using static RhinoPackager.Util;
 
 namespace RhinoPackager.Commands;
 
 public class Nuget(Props props, string project, string? targets = null, string? certPath = null) : ICommand
 {
+    const string Output = "artifacts/Nuget";
+
     public Task Run(CommandContext context)
     {
-        Pack(context);
-        Sign();
-        Publish(context);
+        ArgumentException.ThrowIfNullOrWhiteSpace(project);
+        var version = NuGetVersion.Parse(props.GetVersion());
+        if (certPath is not null && !File.Exists(certPath))
+            throw new FileNotFoundException($"Signing certificate not found: {certPath}", certPath);
+
+        var password = certPath is null ? null : GetSecret("CERTPASS");
+        var key = context.Publish ? GetSecret("NUGET_KEY") : null;
+
+        using StagingDirectory staging = new(Output);
+        Pack(context, staging.Folder);
+        string package = staging.GetPackage("*.nupkg", excludeSuffix: ".symbols.nupkg");
+        ValidatePackage(package, version);
+
+        if (certPath is not null && password is not null)
+        {
+            ProcessRunner.RunTool("dotnet",
+                ["nuget", "sign", package, "--certificate-path", Path.GetFullPath(certPath),
+                    "--certificate-password", password, "--timestamper", "http://timestamp.digicert.com"],
+                secret: password);
+        }
+
+        // Commit local files first. Push from staging so the CLI only sees symbols from this build.
+        foreach (var extension in new[] { ".snupkg", ".symbols.nupkg" })
+        {
+            var symbols = Path.ChangeExtension(package, extension);
+            if (File.Exists(symbols))
+                staging.Save(symbols, keepSource: context.Publish);
+        }
+        staging.Save(package, keepSource: context.Publish);
+
+        if (key is not null)
+        {
+            ProcessRunner.RunTool("dotnet",
+                ["nuget", "push", package, "--api-key", key, "--source", "https://api.nuget.org/v3/index.json"],
+                secret: key);
+        }
 
         return Task.CompletedTask;
     }
 
-    void Pack(CommandContext context)
+    void Pack(CommandContext context, string folder)
     {
-        var folder = GetFolder();
-        List<string> arguments = ["pack", project];
+        List<string> arguments = ["pack", project, "--output", folder];
         AddDotnetDefaults(arguments, context);
-        arguments.Add("--output");
-        arguments.Add(folder);
 
         if (targets is not null)
         {
-            var targetProperty = targets.Contains(';', StringComparison.Ordinal)
-                ? "TargetFrameworks"
-                : "TargetFramework";
+            string[] frameworks = targets.Split(';', StringSplitOptions.TrimEntries);
+            if (frameworks.Any(t => t.Length == 0 || t.IndexOfAny(['"', ',', '=']) >= 0))
+                throw new ArgumentException("Expected a semicolon-separated list of target frameworks.");
 
-            arguments.Add($"-p:{targetProperty}={targets}");
+            // Override both properties so build and pack agree regardless of the project's defaults.
+            arguments.Add(frameworks.Length == 1 ? $"-p:TargetFramework={frameworks[0]}" : "-p:TargetFramework=");
+            arguments.Add($"-p:TargetFrameworks=\"{string.Join(';', frameworks)}\"");
         }
 
-        _ = ProcessRunner.Run("dotnet", arguments);
+        ProcessRunner.RunTool("dotnet", arguments);
     }
 
-    void Publish(CommandContext context)
+    static void ValidatePackage(string path, NuGetVersion expected)
     {
-        if (!context.Publish)
-        {
-            Log("Skipping publishing Nuget package...");
-            return;
-        }
-
-        var packageFile = GetPackageFileName();
-        var key = GetSecret("NUGET_KEY");
-        var folder = GetFolder();
-
-        _ = ProcessRunner.Run(
-            "dotnet",
-            ["nuget", "push", packageFile, "--api-key", key, "--source", "https://api.nuget.org/v3/index.json"],
-            folder,
-            [key]);
+        using var archive = ZipFile.OpenRead(path);
+        var spec = archive.Entries.Single(entry => entry.Name == entry.FullName
+            && entry.Name.EndsWith(".nuspec", StringComparison.OrdinalIgnoreCase));
+        using var stream = spec.Open();
+        var root = XElement.Load(stream);
+        var ns = root.Name.Namespace;
+        var version = root.Element(ns + "metadata")?.Element(ns + "version")?.Value;
+        if (!NuGetVersion.TryParse(version, out var actual) || actual != expected)
+            throw new InvalidDataException($"Expected version {expected}, found '{version}' in {spec.Name}.");
     }
-
-    void Sign()
-    {
-        if (certPath is null)
-        {
-            Log("Skipping signing package...");
-            return;
-        }
-
-        string packageFile = GetPackageFileName();
-        var certPass = GetSecret("CERTPASS");
-        var timeStamper = "http://timestamp.digicert.com";
-        var folder = GetFolder();
-
-        _ = ProcessRunner.Run(
-            "nuget",
-            [
-                "sign",
-                packageFile,
-                "-CertificatePath",
-                certPath,
-                "-CertificatePassword",
-                certPass,
-                "-Timestamper",
-                timeStamper,
-                "-NonInteractive"
-            ],
-            folder,
-            [certPass]);
-    }
-
-    string GetPackageFileName()
-    {
-        Props projectProps = new(project);
-        var name = projectProps.Get("PackageId");
-
-        var version = props.GetVersion();
-        return $"{name}.{version}.nupkg";
-    }
-
-    static string GetFolder() => Path.Combine("artifacts", "Nuget");
 }

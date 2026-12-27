@@ -10,13 +10,36 @@ public static class ProcessRunner
         string? workingDirectory = null,
         IEnumerable<string>? redacted = null)
     {
-        var secrets = GetSecrets(redacted);
         using var process = CreateProcess(executable, arguments, workingDirectory);
-        var command = FormatCommand(executable, arguments, secrets);
+        Run(process, GetSecrets(redacted));
+        return process.ExitCode;
+    }
 
+    internal static void RunTool(string executable, IReadOnlyList<string> arguments, string? workingDirectory = null,
+        string? secret = null, string? yakToken = null)
+    {
+        using var process = CreateProcess(executable, arguments, workingDirectory);
+        var environment = process.StartInfo.Environment;
+        foreach (var key in new[] { "GITHUB_TOKEN", "NUGET_KEY", "CERTPASS", "YAK_TOKEN" })
+            _ = environment.Remove(key);
+        if (yakToken is not null)
+            environment["YAK_TOKEN"] = yakToken;
+
+        Run(process, GetSecrets([secret, yakToken]));
+    }
+
+    static void Run(Process process, string[] secrets)
+    {
+        void LogLine(object sender, DataReceivedEventArgs line)
+        {
+            if (line.Data is not null)
+                Util.Log(Redact(line.Data, secrets));
+        }
+
+        var command = Format(process.StartInfo.FileName, process.StartInfo.ArgumentList, secrets);
         Util.Log($"> {command}");
-        process.OutputDataReceived += (_, line) => LogLine(line.Data, secrets);
-        process.ErrorDataReceived += (_, line) => LogLine(line.Data, secrets);
+        process.OutputDataReceived += LogLine;
+        process.ErrorDataReceived += LogLine;
 
         _ = process.Start();
         process.BeginOutputReadLine();
@@ -25,8 +48,6 @@ public static class ProcessRunner
 
         if (process.ExitCode != 0)
             throw new InvalidOperationException($"Command failed ({process.ExitCode}): {command}");
-
-        return process.ExitCode;
     }
 
     public static string Capture(
@@ -37,63 +58,53 @@ public static class ProcessRunner
     {
         var secrets = GetSecrets(redacted);
         using var process = CreateProcess(executable, arguments, workingDirectory);
-        var command = FormatCommand(executable, arguments, secrets);
-
         _ = process.Start();
+        // Drain both pipes concurrently so a full stderr buffer cannot block stdout.
+        var errorTask = process.StandardError.ReadToEndAsync();
         var output = process.StandardOutput.ReadToEnd();
-        var error = process.StandardError.ReadToEnd();
+        var error = errorTask.GetAwaiter().GetResult();
         process.WaitForExit();
 
         if (process.ExitCode != 0)
         {
-            var message = Redact(error.Trim(), secrets);
+            var command = Format(executable, arguments, secrets);
+            var message = Redact(string.IsNullOrWhiteSpace(error) ? output : error, secrets).Trim();
             throw new InvalidOperationException($"Command failed ({process.ExitCode}): {command}{Environment.NewLine}{message}");
         }
 
-        return Redact(output.Trim(), secrets);
+        return Redact(output, secrets).Trim();
     }
 
-    public static string FormatCommand(string executable, IReadOnlyList<string> arguments, IEnumerable<string>? redacted = null)
+    public static string FormatCommand(string executable, IReadOnlyList<string> arguments,
+        IEnumerable<string>? redacted = null) =>
+        Format(executable, arguments, GetSecrets(redacted));
+
+    static string Format(string executable, IReadOnlyList<string> arguments, string[] secrets)
     {
-        var command = string.Join(" ", [executable, .. arguments.Select(Quote)]);
-        return Redact(command, GetSecrets(redacted));
+        var command = string.Join(' ', [Quote(executable), .. arguments.Select(Quote)]);
+        return Redact(command, secrets);
     }
 
     static Process CreateProcess(string executable, IReadOnlyList<string> arguments, string? workingDirectory)
     {
-        Process process = new()
+        ProcessStartInfo start = new(executable, arguments)
         {
-            StartInfo = new()
-            {
-                FileName = executable,
-                UseShellExecute = false,
-                CreateNoWindow = true,
-                RedirectStandardOutput = true,
-                RedirectStandardError = true,
-            }
+            WorkingDirectory = workingDirectory ?? "",
+            CreateNoWindow = true,
+            RedirectStandardOutput = true,
+            RedirectStandardError = true
         };
 
-        if (workingDirectory is not null)
-            process.StartInfo.WorkingDirectory = workingDirectory;
+        // Reused MSBuild workers can keep redirected pipes open after dotnet exits.
+        if (Path.GetFileNameWithoutExtension(executable).Equals("dotnet", StringComparison.OrdinalIgnoreCase))
+            start.Environment["MSBUILDDISABLENODEREUSE"] = "1";
 
-        foreach (var argument in arguments)
-            process.StartInfo.ArgumentList.Add(argument);
-
-        return process;
+        return new() { StartInfo = start };
     }
 
-    static string[] GetSecrets(IEnumerable<string>? redacted) =>
-        redacted?
-            .Where(secret => !string.IsNullOrEmpty(secret))
-            .Distinct(StringComparer.Ordinal)
-            .ToArray()
-        ?? [];
-
-    static void LogLine(string? line, string[] secrets)
-    {
-        if (line is not null)
-            Util.Log(Redact(line, secrets));
-    }
+    // Replace longer secrets first when one is a prefix of another.
+    static string[] GetSecrets(IEnumerable<string?>? values) =>
+        values?.OfType<string>().Where(s => s.Length > 0).OrderByDescending(s => s.Length).ToArray() ?? [];
 
     static string Redact(string text, string[] secrets)
     {
@@ -104,5 +115,5 @@ public static class ProcessRunner
     }
 
     static string Quote(string value) =>
-        value.Contains(' ', StringComparison.Ordinal) ? $"\"{value}\"" : value;
+        value.Length == 0 || value.Any(char.IsWhiteSpace) ? $"\"{value}\"" : value;
 }

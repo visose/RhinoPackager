@@ -1,72 +1,55 @@
-using System.Text;
+﻿using YamlDotNet.Core;
 using YamlDotNet.Serialization;
 using YamlDotNet.Serialization.NamingConventions;
 
 namespace RhinoPackager;
 
-sealed record ReleaseItem
+sealed class ReleaseNotes
 {
     public required string Version { get; init; }
-    public required List<string> Changes { get; init; }
-}
+    public required string[] Changes { get; init; }
 
-static class ReleaseNotes
-{
-    public static string? GetReleaseNotes(string? releaseFile, string version)
+    public static string? Load(string? releaseFile, string version)
     {
         if (releaseFile is null)
             return null;
 
-        var matchingNotes = GetAllReleaseNotes(releaseFile)
-            .Where(note => note.Version == version)
-            .ToArray();
-
-        if (matchingNotes.Length == 0)
-            throw new InvalidOperationException($"Release notes for version '{version}' were not found in {releaseFile}.");
-
-        if (matchingNotes.Length > 1)
-            throw new InvalidOperationException($"Release notes for version '{version}' are duplicated in {releaseFile}.");
-
-        var notes = matchingNotes[0];
-        StringBuilder text = new();
-        _ = text
-            .Append("Changes in ")
-            .Append(version)
-            .AppendLine(":");
-
-        foreach (var change in notes.Changes)
+        Dictionary<string, string[]> versions = new(StringComparer.Ordinal);
+        foreach (var note in Read(releaseFile))
         {
-            _ = text
-                .Append(" - ")
-                .AppendLine(change);
+            if (note is null || string.IsNullOrWhiteSpace(note.Version))
+                throw new InvalidDataException($"Missing release version in {releaseFile}.");
+            if (!versions.TryAdd(note.Version, note.Changes))
+                throw new InvalidDataException($"Duplicate version '{note.Version}' in {releaseFile}.");
+            if (note.Changes is not { Length: > 0 } || note.Changes.Any(string.IsNullOrWhiteSpace))
+                throw new InvalidDataException($"Missing or empty changes for version '{note.Version}' in {releaseFile}.");
         }
 
-        return text.ToString();
+        if (!versions.TryGetValue(version, out var changes))
+            throw new InvalidDataException($"Release notes for version '{version}' were not found in {releaseFile}.");
+
+        var bullets = string.Join(Environment.NewLine, changes.Select(change => $" - {change}"));
+        return $"Changes in {version}:{Environment.NewLine}{bullets}{Environment.NewLine}";
     }
 
-    static List<ReleaseItem> GetAllReleaseNotes(string releaseFile)
+    static ReleaseNotes[] Read(string releaseFile)
     {
-        if (!File.Exists(releaseFile))
-            throw new FileNotFoundException($"Release notes file was not found: {releaseFile}", releaseFile);
-
-        var text = File.ReadAllText(releaseFile);
-
+        using var file = File.OpenText(releaseFile);
         var deserializer = new DeserializerBuilder()
             .WithNamingConvention(CamelCaseNamingConvention.Instance)
+            .WithDuplicateKeyChecking()
+            .WithEnforceNullability()
+            .WithEnforceRequiredMembers()
             .Build();
 
-        var notes = deserializer.Deserialize<List<ReleaseItem>>(text)
-            ?? throw new InvalidOperationException($"Release notes file is empty: {releaseFile}.");
-
-        foreach (var note in notes)
+        try
         {
-            if (string.IsNullOrWhiteSpace(note.Version))
-                throw new InvalidOperationException($"Release notes file contains an item without a version: {releaseFile}.");
-
-            if (note.Changes is null)
-                throw new InvalidOperationException($"Release notes for version '{note.Version}' do not define changes: {releaseFile}.");
+            return deserializer.Deserialize<ReleaseNotes[]>(file)
+                ?? throw new InvalidDataException($"Empty release notes file: {releaseFile}.");
         }
-
-        return notes;
+        catch (YamlException ex)
+        {
+            throw new InvalidDataException($"Invalid YAML in {releaseFile} at {ex.Start}: {ex.Message}", ex);
+        }
     }
 }

@@ -1,209 +1,129 @@
-﻿using System.Runtime.InteropServices;
-using System.Text;
-using System.Text.RegularExpressions;
+﻿using System.Text.RegularExpressions;
 using static RhinoPackager.Util;
 
 namespace RhinoPackager.Commands;
 
-public class Yak(Props props, string sourceFolder, string[] tags, string[]? exclude = null, bool publish = true) : ICommand
+public partial class Yak(
+    Props props, string sourceFolder, string[] tags, string[]? exclude = null, bool publish = true) : ICommand
 {
-    const string LinuxYakUrl = "https://files.mcneel.com/yak/tools/0.13.0/linux-x64/yak";
-    const string WindowsRhinoYakPath = "C:/Program Files/Rhino 8/System/Yak.exe";
+    const string Output = "artifacts/yak";
 
-    readonly Props _props = props;
-    readonly string _sourceFolder = sourceFolder;
-    readonly string[] _tags = tags;
-    readonly string[] _excludePatterns = exclude ?? [];
-    readonly bool _publish = publish;
+    [GeneratedRegex(@"\A(?:rh[0-9]+(?:_[0-9]+)?|any)-(?:win|mac|any)\z",
+        RegexOptions.IgnoreCase | RegexOptions.CultureInvariant)]
+    private static partial Regex DistributionTag { get; }
+
+    readonly Regex[] _exclusions = [.. (exclude ?? []).Select(CreateExclusion)];
 
     public async Task Run(CommandContext context)
     {
-        await Package();
+        var source = GetSourceFolder(sourceFolder);
+        if (IsWithin(source.FullName, Output) || IsWithin(Output, source.FullName))
+            throw new ArgumentException($"Yak source and output folders overlap: {source.FullName} and {Output}.");
 
-        if (!_publish)
-            return;
+        string[] packages = [.. tags.Select(tag => GetPackageFileName(props, tag))];
+        if (packages.Length == 0 || packages.Distinct(StringComparer.Ordinal).Count() != packages.Length)
+            throw new ArgumentException("Expected one or more distinct Yak distribution tags.");
 
-        await Publish(context);
+        YakManifest manifest = new(props);
+        var inputs = GetInputs(source);
+        if (!inputs.Keys.Contains(manifest.Icon, StringComparer.Ordinal))
+            throw new FileNotFoundException($"Yak icon is missing or excluded: {manifest.Icon}", manifest.Icon);
+
+        string yak = await YakTool.GetPath();
+        using StagingDirectory staging = new(Output);
+        foreach (var (relative, file) in inputs)
+        {
+            string path = Path.Combine(staging.Folder, relative);
+            _ = Directory.CreateDirectory(Path.GetDirectoryName(path)!);
+            var copy = file.CopyTo(path);
+            if (OperatingSystem.IsWindows() && copy.IsReadOnly)
+                copy.IsReadOnly = false;
+        }
+
+        manifest.Save(staging.Folder);
+        ProcessRunner.RunTool(yak, ["build"], staging.Folder);
+        var built = staging.GetPackage("*.yak");
+
+        for (int i = 0; i < packages.Length; i++)
+            staging.Save(built, packages[i], keepSource: i < packages.Length - 1);
+
+        if (publish && context.Publish)
+        {
+            var token = Environment.GetEnvironmentVariable("YAK_TOKEN");
+            foreach (var file in packages)
+                ProcessRunner.RunTool(yak, ["push", file], Output, yakToken: token);
+        }
     }
 
-    async Task Package()
+    public static string GetPackageFileName(Props props, string tag)
     {
-        var folder = GetFolder();
+        ArgumentException.ThrowIfNullOrWhiteSpace(tag);
+        if (!DistributionTag.IsMatch(tag))
+            throw new ArgumentException($"Invalid Yak distribution tag: '{tag}'.", nameof(tag));
 
-        if (Directory.Exists(folder))
-            Directory.Delete(folder, true);
+        string name = $"{props.GetName()}-{props.GetVersion()}-{tag}.yak".ToLowerInvariant();
+        if (name.IndexOfAny(['/', '\\', ':']) >= 0 || name.StartsWith('-'))
+            throw new ArgumentException($"Invalid Yak package filename: {name}.");
 
-        _ = Directory.CreateDirectory(folder);
+        return name;
+    }
 
-        var sourceFolder = Path.GetFullPath(_sourceFolder);
+    static bool IsWithin(string parent, string path)
+    {
+        var relative = Path.GetRelativePath(parent, path);
+        return !Path.IsPathRooted(relative) && relative != ".."
+            && !relative.StartsWith($"..{Path.DirectorySeparatorChar}", StringComparison.Ordinal);
+    }
 
-        if (!Directory.Exists(sourceFolder))
-            throw new DirectoryNotFoundException($"Yak source folder not found: {sourceFolder}");
-
-        foreach (var source in Directory.EnumerateFiles(sourceFolder, "*", SearchOption.AllDirectories))
+    Dictionary<string, FileInfo> GetInputs(DirectoryInfo source)
+    {
+        Dictionary<string, FileInfo> inputs = new(StringComparer.OrdinalIgnoreCase);
+        foreach (var item in source.EnumerateFileSystemInfos("*", SearchOption.AllDirectories))
         {
-            var relativePath = Path.GetRelativePath(sourceFolder, source);
-            var relativePackagePath = NormalizePackagePath(relativePath);
-
-            if (IsExcluded(relativePackagePath))
+            RejectLink(item);
+            if (item is not FileInfo file)
                 continue;
 
-            var destination = Path.Combine(folder, relativePath);
-            var dir = Path.GetDirectoryName(destination);
-
-            if (!string.IsNullOrWhiteSpace(dir))
-                _ = Directory.CreateDirectory(dir);
-
-            File.Copy(source, destination, true);
-        }
-
-        Manifest manifest = new(_props);
-        manifest.Save(folder);
-
-        string yak = await GetYakPath();
-        _ = ProcessRunner.Run(yak, ["build"], folder);
-
-        var packagePaths = Directory.GetFiles(folder, "*.yak");
-
-        if (packagePaths.Length != 1)
-            throw new InvalidOperationException($"Yak build should produce exactly one .yak file, but produced {packagePaths.Length}.");
-
-        var packagePath = packagePaths[0];
-
-        foreach (var tag in _tags)
-        {
-            var newPackagePath = Path.Combine(folder, GetPackageFileName(_props, tag));
-
-            if (packagePath.Equals(newPackagePath, StringComparison.OrdinalIgnoreCase))
+            var relative = Path.GetRelativePath(source.FullName, file.FullName).Replace(Path.DirectorySeparatorChar, '/');
+            if (_exclusions.Any(pattern => pattern.IsMatch(relative)))
                 continue;
 
-            File.Copy(packagePath, newPackagePath);
-            Log($"File copied to: {Path.GetFileName(newPackagePath)}");
-        }
-    }
-
-    async Task Publish(CommandContext context)
-    {
-        string yak = await GetYakPath();
-        var folder = GetFolder();
-
-        if (!context.Publish)
-        {
-            Log("Skipping publishing Yak packages...");
-            return;
-        }
-
-        foreach (var tag in _tags)
-        {
-            var packageFile = GetPackageFileName(_props, tag);
-            _ = ProcessRunner.Run(yak, ["push", packageFile], folder);
-        }
-    }
-
-    static async Task<string> GetYakPath()
-    {
-        var localPath = Environment.GetEnvironmentVariable("YAK_PATH");
-
-        if (!string.IsNullOrWhiteSpace(localPath))
-        {
-            var fullPath = Path.GetFullPath(localPath);
-
-            if (!File.Exists(fullPath))
-                throw new FileNotFoundException($"YAK_PATH points to a file that does not exist: {fullPath}", fullPath);
-
-            return fullPath;
-        }
-
-        if (RuntimeInformation.IsOSPlatform(OSPlatform.Windows) && File.Exists(WindowsRhinoYakPath))
-            return WindowsRhinoYakPath;
-
-        if (!RuntimeInformation.IsOSPlatform(OSPlatform.Linux))
-            throw new PlatformNotSupportedException($"Set YAK_PATH or install Rhino 8 at {WindowsRhinoYakPath} to use Yak on this platform.");
-
-        var yakPath = Path.GetFullPath(Path.Combine("artifacts", "tools", "yak"));
-
-        if (File.Exists(yakPath))
-            return yakPath;
-
-        var directory = Path.GetDirectoryName(yakPath)
-            ?? throw new InvalidOperationException("Invalid Yak path.");
-
-        _ = Directory.CreateDirectory(directory);
-
-        using HttpClient http = new();
-        var bytes = await http.GetByteArrayAsync(LinuxYakUrl);
-        await File.WriteAllBytesAsync(yakPath, bytes);
-
-        _ = ProcessRunner.Run("chmod", ["+x", yakPath]);
-
-        return yakPath;
-    }
-
-    public static string GetPackageFileName(Props props, string tag) =>
-        $"{props.GetName()}-{props.GetVersion()}-{tag}.yak".ToLowerInvariant();
-
-    bool IsExcluded(string packagePath)
-    {
-        foreach (var pattern in _excludePatterns)
-        {
-            if (MatchesPattern(packagePath, pattern))
-                return true;
-        }
-
-        return false;
-    }
-
-    static bool MatchesPattern(string packagePath, string pattern)
-    {
-        pattern = NormalizePackagePath(pattern).Trim();
-
-        if (pattern.Length == 0)
-            return false;
-
-        if (pattern.StartsWith("regex:", StringComparison.OrdinalIgnoreCase))
-            return Regex.IsMatch(packagePath, pattern[6..], RegexOptions.IgnoreCase);
-
-        var target = pattern.Contains('/') ? packagePath : Path.GetFileName(packagePath);
-        var regex = WildcardToRegex(pattern);
-        return Regex.IsMatch(target, regex, RegexOptions.IgnoreCase);
-    }
-
-    static string NormalizePackagePath(string path) =>
-        path.Replace('\\', '/');
-
-    static string WildcardToRegex(string pattern)
-    {
-        StringBuilder builder = new("^");
-
-        for (int i = 0; i < pattern.Length; i++)
-        {
-            var c = pattern[i];
-
-            if (c == '*')
+            if (relative.Equals("manifest.yml", StringComparison.OrdinalIgnoreCase)
+                || relative.Equals("manifest.yaml", StringComparison.OrdinalIgnoreCase)
+                || relative.EndsWith(".yak", StringComparison.OrdinalIgnoreCase)
+                || relative.IndexOfAny(['\\', ':']) >= 0)
             {
-                if (i + 1 < pattern.Length && pattern[i + 1] == '*')
-                {
-                    _ = builder.Append(".*");
-                    i++;
-                    continue;
-                }
-
-                _ = builder.Append("[^/]*");
-                continue;
+                throw new InvalidDataException($"Unexpected Yak input '{relative}'. Exclude it from the package.");
             }
 
-            if (c == '?')
-            {
-                _ = builder.Append("[^/]");
-                continue;
-            }
-
-            _ = builder.Append(Regex.Escape(c.ToString()));
+            if (!inputs.TryAdd(relative, file))
+                throw new InvalidDataException($"Duplicate Yak input: {relative}");
         }
 
-        _ = builder.Append('$');
-        return builder.ToString();
+        return inputs;
     }
 
-    static string GetFolder() => Path.Combine("artifacts", "yak");
+    static Regex CreateExclusion(string pattern)
+    {
+        const string prefix = "regex:";
+        ArgumentException.ThrowIfNullOrWhiteSpace(pattern);
+        pattern = pattern.Trim();
+        var expression = pattern.StartsWith(prefix, StringComparison.OrdinalIgnoreCase)
+            ? pattern[prefix.Length..]
+            : GlobToRegex(pattern.Replace('\\', '/'));
+        ArgumentException.ThrowIfNullOrWhiteSpace(expression);
+        return new(expression, RegexOptions.IgnoreCase | RegexOptions.CultureInvariant, TimeSpan.FromSeconds(2));
+    }
+
+    static string GlobToRegex(string pattern)
+    {
+        // A bare filename matches at any depth. **/ also matches zero directories.
+        string start = pattern.Contains('/') ? @"\A" : @"(?:\A|/)";
+        var glob = Regex.Escape(pattern)
+            .Replace(@"\*\*/", "(?:.*/)?", StringComparison.Ordinal)
+            .Replace(@"\*\*", ".*", StringComparison.Ordinal)
+            .Replace(@"\*", "[^/]*", StringComparison.Ordinal)
+            .Replace(@"\?", "[^/]", StringComparison.Ordinal);
+        return start + glob + @"\z";
+    }
 }

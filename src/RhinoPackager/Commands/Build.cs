@@ -18,7 +18,7 @@ public class Build(string project, string target = "publish", string[]? argument
         AddDotnetDefaults(dotnetArguments, context);
 
         dotnetArguments.AddRange(arguments ?? []);
-        _ = ProcessRunner.Run("dotnet", dotnetArguments);
+        ProcessRunner.RunTool("dotnet", dotnetArguments);
         return Task.CompletedTask;
     }
 }

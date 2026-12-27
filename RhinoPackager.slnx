@@ -1,4 +1,5 @@
 <Solution>
   <Project Path="build\RhinoPackager.Build\RhinoPackager.Build.csproj" />
   <Project Path="src\RhinoPackager\RhinoPackager.csproj" />
+  <Project Path="tests\RhinoPackager.Tests\RhinoPackager.Tests.csproj" />
 </Solution>

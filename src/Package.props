@@ -3,13 +3,15 @@
   <PropertyGroup>
     <Product>RhinoPackager</Product>
     <Title>Rhino Packager</Title>
-    <Version>1.5.1</Version>
+    <Version>1.6.0</Version>
     <Authors>visose</Authors>
     <Description>Package and publish Rhino and Grasshopper plugins.</Description>
     <PackageTags>Rhino;Grasshopper;Package;Build;Yak</PackageTags>
     <Company>$(Authors)</Company>
+    <Copyright>Copyright (c) 2021-$([System.DateTime]::Now.Year) $(Authors)</Copyright>
     <PackageLicenseExpression>MIT</PackageLicenseExpression>
     <PackageProjectUrl>https://github.com/visose/rhinopackager</PackageProjectUrl>
+    <PackageReleaseNotes>$(PackageProjectUrl)/releases/tag/$(Version)</PackageReleaseNotes>
     <RepositoryUrl>https://github.com/visose/rhinopackager.git</RepositoryUrl>
     <PackageReadmeFile>README.md</PackageReadmeFile>
   </PropertyGroup>
