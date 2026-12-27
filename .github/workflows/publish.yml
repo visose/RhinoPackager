@@ -23,6 +23,7 @@ jobs:
 
     permissions:
       contents: write
+      id-token: write
 
     env:
       DOTNET_CLI_TELEMETRY_OPTOUT: true
@@ -36,9 +37,15 @@ jobs:
       - uses: actions/setup-dotnet@0f4a354dd5547a28c70b7853dbd95d5b67886e73 # v6.1.0
         with:
           global-json-file: global.json
+      - name: Sign in to NuGet
+        if: env.MODE == '--publish'
+        uses: NuGet/login@8d196754b4036150537f80ac539e15c2f1028841 # v1
+        id: nuget
+        with:
+          user: visose
       - name: Test and package
         run: dotnet run --project build/RhinoPackager.Build -- "$MODE" --configuration "$CONFIGURATION"
         env:
           CONFIGURATION: ${{ inputs.configuration || 'Release' }}
           GITHUB_TOKEN: ${{ env.MODE == '--publish' && secrets.GITHUB_TOKEN || '' }}
-          NUGET_KEY: ${{ env.MODE == '--publish' && secrets.NUGET_KEY || '' }}
+          NUGET_KEY: ${{ steps.nuget.outputs.NUGET_API_KEY }}
